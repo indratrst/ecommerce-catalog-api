@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -99,6 +100,17 @@ type OrderShipmentRequest struct {
 	Status         string `json:"status"`
 }
 
+type OrderTrackingNumberRequest struct {
+	TrackingNumber string `json:"trackingNumber"`
+}
+
+var (
+	ErrOrderNotFound            = errors.New("order not found")
+	ErrTrackingNumberRequired   = errors.New("tracking number is required")
+	ErrTrackingNumberAlreadySet = errors.New("order already has a tracking number")
+	ErrTrackingNotAllowed       = errors.New("tracking number only applies to shipping orders")
+)
+
 type OrderResponse struct {
 	ID                uuid.UUID   `json:"id"`
 	ExternalID        *string     `json:"externalId,omitempty"`
@@ -129,6 +141,7 @@ type OrderRepository interface {
 	FindByID(ctx context.Context, id uuid.UUID) (*Order, error)
 	FindByUserID(ctx context.Context, userID uuid.UUID) ([]Order, error)
 	Update(ctx context.Context, order *Order) error
+	UpdateTrackingNumber(ctx context.Context, id uuid.UUID, trackingNumber string) (*Order, error)
 }
 
 type OrderService interface {
@@ -137,5 +150,6 @@ type OrderService interface {
 	GetAllOrders(ctx context.Context) ([]OrderResponse, error)
 	GetOrderByID(ctx context.Context, id string) (*OrderResponse, error)
 	UpdateShipment(ctx context.Context, orderID string, req OrderShipmentRequest) (*OrderResponse, error)
+	UpdateTrackingNumber(ctx context.Context, orderID string, req OrderTrackingNumberRequest) (*OrderResponse, error)
 	ProcessPaymentWebhook(ctx context.Context, payload map[string]interface{}) error
 }

@@ -453,6 +453,18 @@ Request Body:
 
 Supported `status` values: `READY_TO_PICKUP`, `PICKED_UP`, `SHIPPED`, and `DELIVERED`.
 
+`PATCH /orders/:id/tracking-number` requires an ADMIN or SUPERUSER JWT. It inserts the tracking number for a shipping order and sets `fulfillmentStatus` to `SHIPPED`.
+
+Request Body:
+
+```JSON
+{
+  "trackingNumber": "JX123456789ID"
+}
+```
+
+The tracking number is trimmed and must be at most 100 characters. Pickup orders are rejected (`400`), an order that already has a tracking number is rejected (`409`), and an unknown order returns `404`.
+
 ### Users
 
 `GET /users`, `POST /users`, `PUT /users/:id`, and `DELETE /users/:id` require a SUPERUSER JWT. User responses never include passwords.

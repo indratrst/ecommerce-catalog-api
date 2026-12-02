@@ -84,6 +84,10 @@ Ensure you have the following installed on your host machine:
 
    Configure the Midtrans Payment Notification URL to `https://<your-api-host>/api/v1/payment/midtrans/notification`. The API also supports the legacy path `/api/v1/webhooks/payment`. The webhook signature is verified using the Server Key for real transactions. Midtrans dashboard test notifications use a synthetic `payment_notif_test_...` order ID; these are acknowledged without signature verification or changing an order because they cannot affect payment state. Valid `pending` notifications are also acknowledged without a database update. For a real payment notification to update an order, its `order_id` must match the order's `externalId`. Inventory is decremented exactly once only after a `settlement`, a `success`, or an accepted `capture` notification; creating an order or receiving a pending/failed payment notification does not decrement stock.
 
+   ### Admin tracking number
+
+   Admin and superuser clients can insert a tracking number (resi) for a shipping order with `PATCH /api/v1/orders/:id/tracking-number` and body `{ "trackingNumber": "JX123456789ID" }`. The API trims the value, rejects values longer than 100 characters or pickup orders (`400`), rejects orders that already have a tracking number (`409`), and returns `404` for an unknown order. A successful update sets `fulfillmentStatus` to `SHIPPED`.
+
 ### Admin image uploads
 
 Admin and superuser clients can upload a JPEG, PNG, GIF, or WEBP image (maximum 5 MB) with `POST /api/v1/uploads` as multipart form data, field name `file`. The API saves generated filenames in `UPLOAD_DIR` (default: `uploads/`) and serves them under `/uploads/`. Docker Compose mounts a persistent `api_uploads` volume at `/root/uploads`; keep that volume when redeploying. Set `UPLOAD_DIR` to a persistent mounted path when running outside Compose. Set `PUBLIC_API_URL` to the externally reachable API origin when running behind a proxy or using a hosted frontend, and set `CORS_ALLOWED_ORIGINS` to the frontend origin(s), comma-separated. The local default allows both `http://localhost:3000` and `http://127.0.0.1:3000`.

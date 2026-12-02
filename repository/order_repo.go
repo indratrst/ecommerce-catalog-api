@@ -3,8 +3,10 @@ package repository
 import (
 	"context"
 	"ecommerce-catalog-api/domain"
+	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -140,4 +142,40 @@ func (r *orderRepository) FindByUserID(ctx context.Context, userID uuid.UUID) ([
 
 func (r *orderRepository) Update(ctx context.Context, order *domain.Order) error {
 	return r.db.WithContext(ctx).Save(order).Error
+}
+
+func (r *orderRepository) UpdateTrackingNumber(ctx context.Context, id uuid.UUID, trackingNumber string) (*domain.Order, error) {
+	var order domain.Order
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Preload("Items.ProductVariant.Product").
+			First(&order, "id = ?", id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return domain.ErrOrderNotFound
+			}
+			return err
+		}
+
+		if order.TrackingNumber != nil && strings.TrimSpace(*order.TrackingNumber) != "" {
+			return domain.ErrTrackingNumberAlreadySet
+		}
+		if order.ShippingMethod == domain.ShippingMethodPickupStore {
+			return domain.ErrTrackingNotAllowed
+		}
+
+		if err := tx.Model(&domain.Order{}).Where("id = ?", order.ID).Updates(map[string]interface{}{
+			"tracking_number":    trackingNumber,
+			"fulfillment_status": domain.FulfillmentStatusShipped,
+		}).Error; err != nil {
+			return err
+		}
+
+		order.TrackingNumber = &trackingNumber
+		order.FulfillmentStatus = domain.FulfillmentStatusShipped
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &order, nil
 }

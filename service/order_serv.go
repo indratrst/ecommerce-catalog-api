@@ -7,6 +7,7 @@ import (
 	"net/mail"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -288,6 +289,29 @@ func (s *orderService) UpdateShipment(ctx context.Context, orderID string, req d
 		return nil, fmt.Errorf("unsupported fulfillment status %q", req.Status)
 	}
 	if err := s.orderRepo.Update(ctx, order); err != nil {
+		return nil, err
+	}
+
+	response := orderResponses([]domain.Order{*order})[0]
+	return &response, nil
+}
+
+func (s *orderService) UpdateTrackingNumber(ctx context.Context, orderID string, req domain.OrderTrackingNumberRequest) (*domain.OrderResponse, error) {
+	parsedID, err := uuid.Parse(orderID)
+	if err != nil {
+		return nil, fmt.Errorf("invalid order id")
+	}
+
+	trackingNumber := strings.TrimSpace(req.TrackingNumber)
+	if trackingNumber == "" {
+		return nil, domain.ErrTrackingNumberRequired
+	}
+	if utf8.RuneCountInString(trackingNumber) > 100 {
+		return nil, fmt.Errorf("tracking number must not exceed 100 characters")
+	}
+
+	order, err := s.orderRepo.UpdateTrackingNumber(ctx, parsedID, trackingNumber)
+	if err != nil {
 		return nil, err
 	}
 

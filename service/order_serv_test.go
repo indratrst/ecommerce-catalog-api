@@ -5,6 +5,7 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -67,6 +68,21 @@ func (r *orderRepositoryStub) FindByUserID(context.Context, uuid.UUID) ([]domain
 func (r *orderRepositoryStub) Update(_ context.Context, order *domain.Order) error {
 	r.order = order
 	return nil
+}
+
+func (r *orderRepositoryStub) UpdateTrackingNumber(_ context.Context, id uuid.UUID, trackingNumber string) (*domain.Order, error) {
+	if r.order == nil || r.order.ID != id {
+		return nil, domain.ErrOrderNotFound
+	}
+	if r.order.TrackingNumber != nil && strings.TrimSpace(*r.order.TrackingNumber) != "" {
+		return nil, domain.ErrTrackingNumberAlreadySet
+	}
+	if r.order.ShippingMethod == domain.ShippingMethodPickupStore {
+		return nil, domain.ErrTrackingNotAllowed
+	}
+	r.order.TrackingNumber = &trackingNumber
+	r.order.FulfillmentStatus = domain.FulfillmentStatusShipped
+	return r.order, nil
 }
 
 func TestCreateOrderAllowsGuestCheckout(t *testing.T) {
@@ -226,6 +242,89 @@ func TestProcessPaymentWebhookAcknowledgesMidtransTestNotification(t *testing.T)
 	}
 	if repo.order.PaymentStatus != domain.PaymentStatusPending || repo.order.StockReduced {
 		t.Fatal("Midtrans test notification must not change a real order")
+	}
+}
+
+func TestUpdateTrackingNumberSetsShipped(t *testing.T) {
+	orderID := uuid.New()
+	repo := &orderRepositoryStub{
+		order: &domain.Order{
+			ID:                orderID,
+			ShippingMethod:    domain.ShippingMethodShipping,
+			FulfillmentStatus: domain.FulfillmentStatusProcessing,
+		},
+	}
+	service := NewOrderService(repo).(*orderService)
+
+	res, err := service.UpdateTrackingNumber(context.Background(), orderID.String(), domain.OrderTrackingNumberRequest{TrackingNumber: "  JP1234567890  "})
+	if err != nil {
+		t.Fatalf("UpdateTrackingNumber() error = %v", err)
+	}
+	if res.TrackingNumber == nil || *res.TrackingNumber != "JP1234567890" {
+		t.Fatalf("TrackingNumber = %v, want JP1234567890", res.TrackingNumber)
+	}
+	if res.FulfillmentStatus != string(domain.FulfillmentStatusShipped) {
+		t.Fatalf("FulfillmentStatus = %q, want %q", res.FulfillmentStatus, domain.FulfillmentStatusShipped)
+	}
+	if repo.order.FulfillmentStatus != domain.FulfillmentStatusShipped {
+		t.Fatalf("persisted FulfillmentStatus = %q, want %q", repo.order.FulfillmentStatus, domain.FulfillmentStatusShipped)
+	}
+}
+
+func TestUpdateTrackingNumberRejectsExisting(t *testing.T) {
+	orderID := uuid.New()
+	existing := "OLD-RESI"
+	repo := &orderRepositoryStub{
+		order: &domain.Order{
+			ID:             orderID,
+			ShippingMethod: domain.ShippingMethodShipping,
+			TrackingNumber: &existing,
+		},
+	}
+	service := NewOrderService(repo).(*orderService)
+
+	if _, err := service.UpdateTrackingNumber(context.Background(), orderID.String(), domain.OrderTrackingNumberRequest{TrackingNumber: "NEW-RESI"}); !errors.Is(err, domain.ErrTrackingNumberAlreadySet) {
+		t.Fatalf("UpdateTrackingNumber() error = %v, want ErrTrackingNumberAlreadySet", err)
+	}
+}
+
+func TestUpdateTrackingNumberRejectsPickup(t *testing.T) {
+	orderID := uuid.New()
+	repo := &orderRepositoryStub{
+		order: &domain.Order{
+			ID:             orderID,
+			ShippingMethod: domain.ShippingMethodPickupStore,
+		},
+	}
+	service := NewOrderService(repo).(*orderService)
+
+	if _, err := service.UpdateTrackingNumber(context.Background(), orderID.String(), domain.OrderTrackingNumberRequest{TrackingNumber: "JP123"}); !errors.Is(err, domain.ErrTrackingNotAllowed) {
+		t.Fatalf("UpdateTrackingNumber() error = %v, want ErrTrackingNotAllowed", err)
+	}
+}
+
+func TestUpdateTrackingNumberRejectsEmpty(t *testing.T) {
+	orderID := uuid.New()
+	repo := &orderRepositoryStub{
+		order: &domain.Order{
+			ID:             orderID,
+			ShippingMethod: domain.ShippingMethodShipping,
+		},
+	}
+	service := NewOrderService(repo).(*orderService)
+
+	if _, err := service.UpdateTrackingNumber(context.Background(), orderID.String(), domain.OrderTrackingNumberRequest{TrackingNumber: "   "}); !errors.Is(err, domain.ErrTrackingNumberRequired) {
+		t.Fatalf("UpdateTrackingNumber() error = %v, want ErrTrackingNumberRequired", err)
+	}
+}
+
+func TestUpdateTrackingNumberRejectsUnknownOrder(t *testing.T) {
+	orderID := uuid.New()
+	repo := &orderRepositoryStub{}
+	service := NewOrderService(repo).(*orderService)
+
+	if _, err := service.UpdateTrackingNumber(context.Background(), orderID.String(), domain.OrderTrackingNumberRequest{TrackingNumber: "JP123"}); !errors.Is(err, domain.ErrOrderNotFound) {
+		t.Fatalf("UpdateTrackingNumber() error = %v, want ErrOrderNotFound", err)
 	}
 }
 

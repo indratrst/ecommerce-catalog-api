@@ -5,6 +5,7 @@ import (
 	"ecommerce-catalog-api/domain"
 	"ecommerce-catalog-api/pkg/response"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 
@@ -89,6 +90,30 @@ func (h *OrderHandler) UpdateShipment(c *fiber.Ctx) error {
 	}
 
 	return response.Success(c, fiber.StatusOK, "Shipment updated successfully", res)
+}
+
+func (h *OrderHandler) UpdateTrackingNumber(c *fiber.Ctx) error {
+	orderID := c.Params("id")
+	var req domain.OrderTrackingNumberRequest
+	if err := c.BodyParser(&req); err != nil {
+		return response.Error(c, fiber.StatusBadRequest, "Invalid request body", err.Error())
+	}
+
+	res, err := h.service.UpdateTrackingNumber(c.UserContext(), orderID, req)
+	if err != nil {
+		switch {
+		case errors.Is(err, domain.ErrOrderNotFound):
+			return response.Error(c, fiber.StatusNotFound, err.Error(), nil)
+		case errors.Is(err, domain.ErrTrackingNumberAlreadySet):
+			return response.Error(c, fiber.StatusConflict, err.Error(), nil)
+		case errors.Is(err, domain.ErrTrackingNumberRequired), errors.Is(err, domain.ErrTrackingNotAllowed):
+			return response.Error(c, fiber.StatusBadRequest, err.Error(), nil)
+		default:
+			return response.Error(c, fiber.StatusBadRequest, err.Error(), nil)
+		}
+	}
+
+	return response.Success(c, fiber.StatusOK, "Tracking number updated successfully", res)
 }
 
 func (h *OrderHandler) ProcessPaymentWebhook(c *fiber.Ctx) error {
