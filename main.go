@@ -45,7 +45,9 @@ func main() {
 
 	// --- Order ---
 	orderRepo := repository.NewOrderRepository(db)
-	orderServ := service.NewOrderService(orderRepo)
+	orderNotifier := service.NewOrderNotifierFromEnv()
+	defer orderNotifier.Close()
+	orderServ := service.NewOrderService(orderRepo, orderNotifier)
 	orderHand := handler.NewOrderHandler(orderServ)
 	uploadDir := os.Getenv("UPLOAD_DIR")
 	if uploadDir == "" {
@@ -121,6 +123,7 @@ func main() {
 	protected.Get("/orders/:id", orderHand.GetOrderByID)
 	protected.Patch("/orders/:id/shipment", middleware.RequireAnyRole("ADMIN", "SUPERUSER"), orderHand.UpdateShipment)
 	protected.Patch("/orders/:id/tracking-number", middleware.RequireAnyRole("ADMIN", "SUPERUSER"), orderHand.UpdateTrackingNumber)
+	protected.Get("/orders/:id/shipping-label", middleware.RequireAnyRole("ADMIN", "SUPERUSER"), orderHand.GetShippingLabel)
 
 	// 6. Start Server
 	port := os.Getenv("PORT")

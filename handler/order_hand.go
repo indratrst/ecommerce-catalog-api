@@ -86,7 +86,15 @@ func (h *OrderHandler) UpdateShipment(c *fiber.Ctx) error {
 
 	res, err := h.service.UpdateShipment(c.UserContext(), orderID, req)
 	if err != nil {
-		return response.Error(c, fiber.StatusBadRequest, err.Error(), nil)
+		switch {
+		case errors.Is(err, domain.ErrOrderNotFound):
+			return response.Error(c, fiber.StatusNotFound, err.Error(), nil)
+		case errors.Is(err, domain.ErrTrackingNumberAlreadySet),
+			errors.Is(err, domain.ErrInvalidFulfillmentTransition):
+			return response.Error(c, fiber.StatusConflict, err.Error(), nil)
+		default:
+			return response.Error(c, fiber.StatusBadRequest, err.Error(), nil)
+		}
 	}
 
 	return response.Success(c, fiber.StatusOK, "Shipment updated successfully", res)

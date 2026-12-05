@@ -84,9 +84,28 @@ Ensure you have the following installed on your host machine:
 
    Configure the Midtrans Payment Notification URL to `https://<your-api-host>/api/v1/payment/midtrans/notification`. The API also supports the legacy path `/api/v1/webhooks/payment`. The webhook signature is verified using the Server Key for real transactions. Midtrans dashboard test notifications use a synthetic `payment_notif_test_...` order ID; these are acknowledged without signature verification or changing an order because they cannot affect payment state. Valid `pending` notifications are also acknowledged without a database update. For a real payment notification to update an order, its `order_id` must match the order's `externalId`. Inventory is decremented exactly once only after a `settlement`, a `success`, or an accepted `capture` notification; creating an order or receiving a pending/failed payment notification does not decrement stock.
 
-   ### Admin tracking number
+   ### Fulfillment, tracking number, and shipping label
 
    Admin and superuser clients can insert a tracking number (resi) for a shipping order with `PATCH /api/v1/orders/:id/tracking-number` and body `{ "trackingNumber": "JX123456789ID" }`. The API trims the value, rejects values longer than 100 characters or pickup orders (`400`), rejects orders that already have a tracking number (`409`), and returns `404` for an unknown order. A successful update sets `fulfillmentStatus` to `SHIPPED`.
+
+   `PATCH /api/v1/orders/:id/shipment` also requires ADMIN or SUPERUSER and accepts `{ "status": "...", "trackingNumber": "..." }`. Fulfillment transitions are strict and only allowed after payment is settled:
+
+   - `SHIPPING`: `PROCESSING`/`NOT_APPLICABLE` → `SHIPPED` (tracking number required) → `DELIVERED`.
+   - `PICKUP_STORE`: `PROCESSING`/`NOT_APPLICABLE` → `READY_TO_PICKUP` → `PICKED_UP`.
+
+   Invalid or backward transitions return `409`, unpaid orders return `400`, and unknown orders return `404`.
+
+   `GET /api/v1/orders/:id/shipping-label` returns a print-ready HTML label (ADMIN/SUPERUSER only). It is available only for shipping orders that already have a tracking number; pickup orders return `400` and missing tracking numbers return `409`. Open the URL in a browser and print it.
+
+   ### Order status emails
+
+   Order status emails are sent asynchronously in the background so checkout, webhooks, and admin requests are not blocked by SMTP. Emails are sent to the `customerEmail` stored on the order (guest checkout included) when:
+
+   - payment transitions to settled for the first time (duplicate webhooks do not resend);
+   - a tracking number is issued for the first time; and
+   - a shipping order is marked `DELIVERED` or a pickup order is marked `PICKED_UP`.
+
+   Configure SMTP with `SMTP_HOST`, `SMTP_PORT` (default `587`), `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, and optional `SMTP_FROM_NAME`. For Gmail, `SMTP_HOST` defaults to `smtp.gmail.com` when `SMTP_USER` is a `@gmail.com` address, and `SMTP_FROM` defaults to `SMTP_USER`. Set `SMTP_TLS=true` for implicit TLS (normally port `465`). Set `APP_BASE_URL` to include an order link in the email. If SMTP is not configured, the API keeps running and logs that order emails are disabled.
 
 ### Admin image uploads
 

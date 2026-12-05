@@ -3,7 +3,10 @@ package domain
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -105,11 +108,113 @@ type OrderTrackingNumberRequest struct {
 }
 
 var (
-	ErrOrderNotFound            = errors.New("order not found")
-	ErrTrackingNumberRequired   = errors.New("tracking number is required")
-	ErrTrackingNumberAlreadySet = errors.New("order already has a tracking number")
-	ErrTrackingNotAllowed       = errors.New("tracking number only applies to shipping orders")
+	ErrOrderNotFound                 = errors.New("order not found")
+	ErrTrackingNumberRequired        = errors.New("tracking number is required")
+	ErrTrackingNumberAlreadySet      = errors.New("order already has a tracking number")
+	ErrTrackingNotAllowed            = errors.New("tracking number only applies to shipping orders")
+	ErrShipmentStatusRequired        = errors.New("shipment status is required")
+	ErrInvalidFulfillmentTransition  = errors.New("invalid fulfillment status transition")
+	ErrFulfillmentNotPaid            = errors.New("order payment is not settled")
+	ErrShippingLabelOnlyForShipping  = errors.New("shipping labels are only available for shipping orders")
+	ErrShippingLabelTrackingRequired = errors.New("tracking number is required before printing a shipping label")
 )
+
+// OrderEmailEvent adalah momen status order yang memicu notifikasi email.
+type OrderEmailEvent string
+
+const (
+	OrderEmailPaymentSettled OrderEmailEvent = "PAYMENT_SETTLED"
+	OrderEmailShipped        OrderEmailEvent = "SHIPPED"
+	OrderEmailDelivered      OrderEmailEvent = "DELIVERED"
+	OrderEmailPickedUp       OrderEmailEvent = "PICKED_UP"
+)
+
+// OrderNotifier mengirim notifikasi status order secara non-blocking.
+type OrderNotifier interface {
+	NotifyOrderStatus(ctx context.Context, order *Order, event OrderEmailEvent)
+}
+
+// PaymentNotificationResult membawa order yang terpengaruh dan menandai apakah
+// pembayaran baru saja bertransisi menjadi SETTLEMENT pada pemanggilan ini.
+type PaymentNotificationResult struct {
+	Order             *Order
+	SettledTransition bool
+}
+
+// ShipmentUpdateResult menandai perubahan yang terjadi pada satu transisi
+// fulfillment sehingga service tahu kapan harus mengirim email.
+type ShipmentUpdateResult struct {
+	Order             *Order
+	TrackingNumberSet bool
+	Completed         bool
+	NewStatus         FulfillmentStatus
+}
+
+// ValidateFulfillmentTransition memvalidasi state machine fulfillment dan
+// mengembalikan apakah tracking number baru diset serta apakah order selesai.
+func ValidateFulfillmentTransition(order Order, target FulfillmentStatus, trackingNumber string) (bool, bool, error) {
+	trackingNumber = strings.TrimSpace(trackingNumber)
+	if target == "" {
+		return false, false, ErrShipmentStatusRequired
+	}
+	if order.PaymentStatus != PaymentStatusSettled {
+		return false, false, fmt.Errorf("%w: order %s is %s", ErrFulfillmentNotPaid, order.ID, order.PaymentStatus)
+	}
+
+	invalid := func() error {
+		return fmt.Errorf("%w: cannot move from %q to %q", ErrInvalidFulfillmentTransition, order.FulfillmentStatus, target)
+	}
+
+	switch order.ShippingMethod {
+	case ShippingMethodShipping:
+		switch target {
+		case FulfillmentStatusShipped:
+			if trackingNumber == "" {
+				return false, false, ErrTrackingNumberRequired
+			}
+			if utf8.RuneCountInString(trackingNumber) > 100 {
+				return false, false, fmt.Errorf("tracking number must not exceed 100 characters")
+			}
+			if order.TrackingNumber != nil && strings.TrimSpace(*order.TrackingNumber) != "" {
+				return false, false, ErrTrackingNumberAlreadySet
+			}
+			switch order.FulfillmentStatus {
+			case "", FulfillmentStatusNotApplicable, FulfillmentStatusProcessing, FulfillmentStatusShipped:
+				return true, false, nil
+			default:
+				return false, false, invalid()
+			}
+		case FulfillmentStatusDelivered:
+			if order.FulfillmentStatus != FulfillmentStatusShipped {
+				return false, false, invalid()
+			}
+			return false, true, nil
+		default:
+			return false, false, invalid()
+		}
+	case ShippingMethodPickupStore:
+		switch target {
+		case FulfillmentStatusShipped:
+			return false, false, ErrTrackingNotAllowed
+		case FulfillmentStatusReadyToPickup:
+			switch order.FulfillmentStatus {
+			case "", FulfillmentStatusNotApplicable, FulfillmentStatusProcessing:
+				return false, false, nil
+			default:
+				return false, false, invalid()
+			}
+		case FulfillmentStatusPickedUp:
+			if order.FulfillmentStatus != FulfillmentStatusReadyToPickup {
+				return false, false, invalid()
+			}
+			return false, true, nil
+		default:
+			return false, false, invalid()
+		}
+	default:
+		return false, false, invalid()
+	}
+}
 
 type OrderResponse struct {
 	ID                uuid.UUID   `json:"id"`
@@ -134,14 +239,34 @@ type OrderResponse struct {
 	Items             []OrderItem `json:"items,omitempty"`
 }
 
+type ShippingLabelItem struct {
+	Name     string `json:"name"`
+	Size     string `json:"size,omitempty"`
+	Color    string `json:"color,omitempty"`
+	Quantity int    `json:"quantity"`
+	Price    int    `json:"price"`
+}
+
+type ShippingLabelResponse struct {
+	OrderNumber     string              `json:"orderNumber"`
+	CustomerName    string              `json:"customerName"`
+	CustomerPhone   string              `json:"customerPhone"`
+	ShippingAddress string              `json:"shippingAddress"`
+	ShippingCourier string              `json:"shippingCourier"`
+	TrackingNumber  string              `json:"trackingNumber"`
+	TotalAmount     int                 `json:"totalAmount"`
+	CreatedAt       string              `json:"createdAt"`
+	Items           []ShippingLabelItem `json:"items"`
+}
+
 type OrderRepository interface {
 	CreateWithItems(ctx context.Context, order *Order, items []*OrderItem) error
-	ProcessPaymentNotification(ctx context.Context, externalID string, amount int, status PaymentStatus, paymentMethod string) error
+	ProcessPaymentNotification(ctx context.Context, externalID string, amount int, status PaymentStatus, paymentMethod string) (*PaymentNotificationResult, error)
 	FindAll(ctx context.Context) ([]Order, error)
 	FindByID(ctx context.Context, id uuid.UUID) (*Order, error)
 	FindByUserID(ctx context.Context, userID uuid.UUID) ([]Order, error)
 	Update(ctx context.Context, order *Order) error
-	UpdateTrackingNumber(ctx context.Context, id uuid.UUID, trackingNumber string) (*Order, error)
+	UpdateShipment(ctx context.Context, id uuid.UUID, target FulfillmentStatus, trackingNumber string) (*ShipmentUpdateResult, error)
 }
 
 type OrderService interface {
@@ -151,5 +276,6 @@ type OrderService interface {
 	GetOrderByID(ctx context.Context, id string) (*OrderResponse, error)
 	UpdateShipment(ctx context.Context, orderID string, req OrderShipmentRequest) (*OrderResponse, error)
 	UpdateTrackingNumber(ctx context.Context, orderID string, req OrderTrackingNumberRequest) (*OrderResponse, error)
+	GetShippingLabel(ctx context.Context, orderID string) (*ShippingLabelResponse, error)
 	ProcessPaymentWebhook(ctx context.Context, payload map[string]interface{}) error
 }

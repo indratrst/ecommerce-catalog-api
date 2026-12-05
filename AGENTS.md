@@ -6,7 +6,7 @@
 
 ## Verify
 
-- `go build ./...` passes. `go test ./...` has a pre-existing failure: `TestProcessPaymentWebhookRejectsInvalidSignature` builds a `midtransClient` without `httpClient`, so an invalid signature enters the Midtrans status-API fallback and panics. Don't attribute it to unrelated edits. `go test ./handler` and the other `service` tests pass.
+- `go build ./...` and `go test ./...` pass. The invalid-signature webhook test stubs `httpClient` with a failing transport so the Midtrans status-API fallback fails without real network access.
 - `docker compose up --build -d` is required after Go changes (the image does not hot-reload); logs: `docker compose logs -f api`. Host PostgreSQL port is 5433; inside Compose the DB host is `postgres`.
 
 ## Runtime gotchas
@@ -17,3 +17,5 @@
 - Uploads: `POST /api/v1/uploads` (ADMIN/SUPERUSER) takes multipart `file`, max 5 MB JPEG/PNG/GIF/WEBP. When `SUPABASE_URL` is set the API uploads to Supabase Storage (`SUPABASE_BUCKET`, default `product-images`) using `SUPABASE_SERVICE_ROLE_KEY` or `SUPABASE_ANON_KEY`; otherwise it saves to `UPLOAD_DIR` (Compose mounts `api_uploads`) and builds URLs from `PUBLIC_API_URL`.
 - Roles are uppercase `SUPERUSER`, `ADMIN`, `USER`. User management requires `SUPERUSER`; uploads and shipment updates require ADMIN or SUPERUSER.
 - Checkout uses `OptionalProtected()` so guests are allowed. Midtrans item total including shipping must equal `order.TotalAmount`; stock decrements only on settled/success/captured-with-accept webhooks, and `payment_notif_test_*` IDs are acknowledged without changing orders.
+- Order emails are sent by an async SMTP worker (`service/email_serv.go`) to `order.CustomerEmail`. `SMTP_USER`/`SMTP_PASSWORD` live in `.env`; Gmail defaults host to `smtp.gmail.com`, strips spaces from the app password, and uses `SMTP_USER` as the sender. Missing SMTP config disables email without stopping the API.
+- Shipment transitions are strict and require `paymentStatus=SETTLEMENT`: SHIPPING `PROCESSING→SHIPPED→DELIVERED`, PICKUP `READY_TO_PICKUP→PICKED_UP`. `GET /api/v1/orders/:id/shipping-label` returns printable HTML for shipped shipping orders.

@@ -453,6 +453,13 @@ Request Body:
 
 Supported `status` values: `READY_TO_PICKUP`, `PICKED_UP`, `SHIPPED`, and `DELIVERED`.
 
+Transitions are strict and only allowed after `paymentStatus` is `SETTLEMENT`:
+
+- `SHIPPING`: `PROCESSING`/`NOT_APPLICABLE` → `SHIPPED` (requires `trackingNumber`) → `DELIVERED`.
+- `PICKUP_STORE`: `PROCESSING`/`NOT_APPLICABLE` → `READY_TO_PICKUP` → `PICKED_UP`.
+
+Invalid or backward transitions return `409`, unpaid orders return `400`, and unknown orders return `404`.
+
 `PATCH /orders/:id/tracking-number` requires an ADMIN or SUPERUSER JWT. It inserts the tracking number for a shipping order and sets `fulfillmentStatus` to `SHIPPED`.
 
 Request Body:
@@ -464,6 +471,14 @@ Request Body:
 ```
 
 The tracking number is trimmed and must be at most 100 characters. Pickup orders are rejected (`400`), an order that already has a tracking number is rejected (`409`), and an unknown order returns `404`.
+
+`GET /orders/:id/shipping-label` requires an ADMIN or SUPERUSER JWT and returns an HTML page that is ready to print. It is available only for shipping orders with a tracking number. Pickup orders return `400`, missing tracking numbers return `409`, and unknown orders return `404`.
+
+### Order status emails
+
+The API sends order status emails asynchronously through SMTP so HTTP requests are not blocked. Emails go to the order's `customerEmail` (including guest checkout) when payment first becomes `SETTLEMENT`, when a tracking number is first issued, and when an order becomes `DELIVERED` or `PICKED_UP`. Duplicate payment webhooks do not resend the settled email.
+
+Configure `SMTP_HOST`, `SMTP_PORT` (default `587`), `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, `SMTP_FROM_NAME` (optional), `SMTP_TLS` (optional, for implicit TLS/465), and `APP_BASE_URL` (optional, for order links). When `SMTP_USER` is a Gmail address, `SMTP_HOST` defaults to `smtp.gmail.com` and `SMTP_FROM` defaults to `SMTP_USER`.
 
 ### Users
 

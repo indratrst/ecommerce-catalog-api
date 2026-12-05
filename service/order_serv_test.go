@@ -35,23 +35,34 @@ func (r *orderRepositoryStub) CreateWithItems(_ context.Context, order *domain.O
 	return nil
 }
 
-func (r *orderRepositoryStub) ProcessPaymentNotification(_ context.Context, externalID string, amount int, status domain.PaymentStatus, paymentMethod string) error {
+func (r *orderRepositoryStub) ProcessPaymentNotification(_ context.Context, externalID string, amount int, status domain.PaymentStatus, paymentMethod string) (*domain.PaymentNotificationResult, error) {
 	r.paymentNotificationCalls++
 	if r.order.ExternalID == nil || *r.order.ExternalID != externalID || r.order.TotalAmount != amount {
-		return fmt.Errorf("payment notification does not match order")
+		return nil, fmt.Errorf("payment notification does not match order")
 	}
+	settledTransition := status == domain.PaymentStatusSettled && !r.order.StockReduced
 	r.order.PaymentStatus = status
 	if paymentMethod != "" {
 		r.order.PaymentMethod = &paymentMethod
 	}
 	if status == domain.PaymentStatusSettled {
 		r.order.StockReduced = true
+		if r.order.FulfillmentStatus == "" || r.order.FulfillmentStatus == domain.FulfillmentStatusNotApplicable {
+			if r.order.ShippingMethod == domain.ShippingMethodPickupStore {
+				r.order.FulfillmentStatus = domain.FulfillmentStatusReadyToPickup
+			} else {
+				r.order.FulfillmentStatus = domain.FulfillmentStatusProcessing
+			}
+		}
 	}
-	return nil
+	return &domain.PaymentNotificationResult{Order: r.order, SettledTransition: settledTransition}, nil
 }
 
-func (r *orderRepositoryStub) FindByID(context.Context, uuid.UUID) (*domain.Order, error) {
-	return nil, nil
+func (r *orderRepositoryStub) FindByID(_ context.Context, id uuid.UUID) (*domain.Order, error) {
+	if r.order == nil || r.order.ID != id {
+		return nil, domain.ErrOrderNotFound
+	}
+	return r.order, nil
 }
 
 func (r *orderRepositoryStub) FindAll(context.Context) ([]domain.Order, error) {
@@ -70,19 +81,33 @@ func (r *orderRepositoryStub) Update(_ context.Context, order *domain.Order) err
 	return nil
 }
 
-func (r *orderRepositoryStub) UpdateTrackingNumber(_ context.Context, id uuid.UUID, trackingNumber string) (*domain.Order, error) {
+func (r *orderRepositoryStub) UpdateShipment(_ context.Context, id uuid.UUID, target domain.FulfillmentStatus, trackingNumber string) (*domain.ShipmentUpdateResult, error) {
 	if r.order == nil || r.order.ID != id {
 		return nil, domain.ErrOrderNotFound
 	}
-	if r.order.TrackingNumber != nil && strings.TrimSpace(*r.order.TrackingNumber) != "" {
-		return nil, domain.ErrTrackingNumberAlreadySet
+	trackingSet, completed, err := domain.ValidateFulfillmentTransition(*r.order, target, trackingNumber)
+	if err != nil {
+		return nil, err
 	}
-	if r.order.ShippingMethod == domain.ShippingMethodPickupStore {
-		return nil, domain.ErrTrackingNotAllowed
+	if trackingSet {
+		trimmed := strings.TrimSpace(trackingNumber)
+		r.order.TrackingNumber = &trimmed
 	}
-	r.order.TrackingNumber = &trackingNumber
-	r.order.FulfillmentStatus = domain.FulfillmentStatusShipped
-	return r.order, nil
+	r.order.FulfillmentStatus = target
+	return &domain.ShipmentUpdateResult{
+		Order:             r.order,
+		TrackingNumberSet: trackingSet,
+		Completed:         completed,
+		NewStatus:         target,
+	}, nil
+}
+
+type orderNotifierStub struct {
+	events []domain.OrderEmailEvent
+}
+
+func (n *orderNotifierStub) NotifyOrderStatus(_ context.Context, _ *domain.Order, event domain.OrderEmailEvent) {
+	n.events = append(n.events, event)
 }
 
 func TestCreateOrderAllowsGuestCheckout(t *testing.T) {
@@ -204,6 +229,12 @@ func TestProcessPaymentWebhookReducesStockOnlyForSettledPayment(t *testing.T) {
 	}
 }
 
+type failingRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f failingRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
 func TestProcessPaymentWebhookRejectsInvalidSignature(t *testing.T) {
 	repo := &orderRepositoryStub{
 		order: &domain.Order{
@@ -212,7 +243,12 @@ func TestProcessPaymentWebhookRejectsInvalidSignature(t *testing.T) {
 		},
 	}
 	service := NewOrderService(repo).(*orderService)
-	service.midtrans = &midtransClient{serverKey: "key-test"}
+	service.midtrans = &midtransClient{
+		serverKey: "key-test",
+		httpClient: &http.Client{Transport: failingRoundTripper(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("status API unavailable in tests")
+		})},
+	}
 
 	payload := validMidtransNotification("key-test", "INV/20261117/0001", "350000.00", "settlement")
 	payload["signature_key"] = "invalid"
@@ -251,6 +287,7 @@ func TestUpdateTrackingNumberSetsShipped(t *testing.T) {
 		order: &domain.Order{
 			ID:                orderID,
 			ShippingMethod:    domain.ShippingMethodShipping,
+			PaymentStatus:     domain.PaymentStatusSettled,
 			FulfillmentStatus: domain.FulfillmentStatusProcessing,
 		},
 	}
@@ -276,9 +313,11 @@ func TestUpdateTrackingNumberRejectsExisting(t *testing.T) {
 	existing := "OLD-RESI"
 	repo := &orderRepositoryStub{
 		order: &domain.Order{
-			ID:             orderID,
-			ShippingMethod: domain.ShippingMethodShipping,
-			TrackingNumber: &existing,
+			ID:                orderID,
+			ShippingMethod:    domain.ShippingMethodShipping,
+			PaymentStatus:     domain.PaymentStatusSettled,
+			FulfillmentStatus: domain.FulfillmentStatusShipped,
+			TrackingNumber:    &existing,
 		},
 	}
 	service := NewOrderService(repo).(*orderService)
@@ -294,6 +333,7 @@ func TestUpdateTrackingNumberRejectsPickup(t *testing.T) {
 		order: &domain.Order{
 			ID:             orderID,
 			ShippingMethod: domain.ShippingMethodPickupStore,
+			PaymentStatus:  domain.PaymentStatusSettled,
 		},
 	}
 	service := NewOrderService(repo).(*orderService)
@@ -325,6 +365,234 @@ func TestUpdateTrackingNumberRejectsUnknownOrder(t *testing.T) {
 
 	if _, err := service.UpdateTrackingNumber(context.Background(), orderID.String(), domain.OrderTrackingNumberRequest{TrackingNumber: "JP123"}); !errors.Is(err, domain.ErrOrderNotFound) {
 		t.Fatalf("UpdateTrackingNumber() error = %v, want ErrOrderNotFound", err)
+	}
+}
+
+func TestProcessPaymentWebhookSendsPaidEmailOnce(t *testing.T) {
+	repo := &orderRepositoryStub{
+		order: &domain.Order{
+			ID:                uuid.New(),
+			ExternalID:        stringPointer("INV/20261117/0001"),
+			TotalAmount:       350000,
+			PaymentStatus:     domain.PaymentStatusPending,
+			ShippingMethod:    domain.ShippingMethodShipping,
+			FulfillmentStatus: domain.FulfillmentStatusNotApplicable,
+			CustomerEmail:     "buyer@example.com",
+		},
+	}
+	notifier := &orderNotifierStub{}
+	service := NewOrderService(repo, notifier).(*orderService)
+	service.midtrans = &midtransClient{serverKey: "key-test"}
+
+	payload := validMidtransNotification("key-test", "INV/20261117/0001", "350000.00", "settlement")
+	if err := service.ProcessPaymentWebhook(context.Background(), payload); err != nil {
+		t.Fatalf("ProcessPaymentWebhook() error = %v", err)
+	}
+	if len(notifier.events) != 1 || notifier.events[0] != domain.OrderEmailPaymentSettled {
+		t.Fatalf("notifier events = %v; want one PAYMENT_SETTLED", notifier.events)
+	}
+
+	if err := service.ProcessPaymentWebhook(context.Background(), payload); err != nil {
+		t.Fatalf("ProcessPaymentWebhook(repeat) error = %v", err)
+	}
+	if len(notifier.events) != 1 {
+		t.Fatalf("notifier events after repeated settlement = %v; want exactly one email", notifier.events)
+	}
+}
+
+func TestUpdateTrackingNumberSendsShippedEmail(t *testing.T) {
+	orderID := uuid.New()
+	repo := &orderRepositoryStub{
+		order: &domain.Order{
+			ID:                orderID,
+			ShippingMethod:    domain.ShippingMethodShipping,
+			PaymentStatus:     domain.PaymentStatusSettled,
+			FulfillmentStatus: domain.FulfillmentStatusProcessing,
+			CustomerEmail:     "buyer@example.com",
+		},
+	}
+	notifier := &orderNotifierStub{}
+	service := NewOrderService(repo, notifier).(*orderService)
+
+	if _, err := service.UpdateTrackingNumber(context.Background(), orderID.String(), domain.OrderTrackingNumberRequest{TrackingNumber: "JX123"}); err != nil {
+		t.Fatalf("UpdateTrackingNumber() error = %v", err)
+	}
+	if len(notifier.events) != 1 || notifier.events[0] != domain.OrderEmailShipped {
+		t.Fatalf("notifier events = %v; want one SHIPPED email", notifier.events)
+	}
+}
+
+func TestUpdateShipmentSendsShippedAndDeliveredEmails(t *testing.T) {
+	orderID := uuid.New()
+	repo := &orderRepositoryStub{
+		order: &domain.Order{
+			ID:                orderID,
+			ShippingMethod:    domain.ShippingMethodShipping,
+			PaymentStatus:     domain.PaymentStatusSettled,
+			FulfillmentStatus: domain.FulfillmentStatusProcessing,
+			CustomerEmail:     "buyer@example.com",
+		},
+	}
+	notifier := &orderNotifierStub{}
+	service := NewOrderService(repo, notifier).(*orderService)
+
+	shipped, err := service.UpdateShipment(context.Background(), orderID.String(), domain.OrderShipmentRequest{
+		Status:         "shipped",
+		TrackingNumber: "  JX1234567890  ",
+	})
+	if err != nil {
+		t.Fatalf("UpdateShipment(SHIPPED) error = %v", err)
+	}
+	if shipped.TrackingNumber == nil || *shipped.TrackingNumber != "JX1234567890" {
+		t.Fatalf("tracking number = %v; want trimmed JX1234567890", shipped.TrackingNumber)
+	}
+	if shipped.FulfillmentStatus != string(domain.FulfillmentStatusShipped) {
+		t.Fatalf("fulfillment status = %q; want SHIPPED", shipped.FulfillmentStatus)
+	}
+
+	delivered, err := service.UpdateShipment(context.Background(), orderID.String(), domain.OrderShipmentRequest{Status: "DELIVERED"})
+	if err != nil {
+		t.Fatalf("UpdateShipment(DELIVERED) error = %v", err)
+	}
+	if delivered.FulfillmentStatus != string(domain.FulfillmentStatusDelivered) {
+		t.Fatalf("fulfillment status = %q; want DELIVERED", delivered.FulfillmentStatus)
+	}
+	wantEvents := []domain.OrderEmailEvent{domain.OrderEmailShipped, domain.OrderEmailDelivered}
+	if len(notifier.events) != len(wantEvents) {
+		t.Fatalf("notifier events = %v; want %v", notifier.events, wantEvents)
+	}
+	for index := range wantEvents {
+		if notifier.events[index] != wantEvents[index] {
+			t.Fatalf("notifier events = %v; want %v", notifier.events, wantEvents)
+		}
+	}
+}
+
+func TestUpdateShipmentPickupFlow(t *testing.T) {
+	orderID := uuid.New()
+	repo := &orderRepositoryStub{
+		order: &domain.Order{
+			ID:                orderID,
+			ShippingMethod:    domain.ShippingMethodPickupStore,
+			PaymentStatus:     domain.PaymentStatusSettled,
+			FulfillmentStatus: domain.FulfillmentStatusReadyToPickup,
+			CustomerEmail:     "buyer@example.com",
+		},
+	}
+	notifier := &orderNotifierStub{}
+	service := NewOrderService(repo, notifier).(*orderService)
+
+	response, err := service.UpdateShipment(context.Background(), orderID.String(), domain.OrderShipmentRequest{Status: "PICKED_UP"})
+	if err != nil {
+		t.Fatalf("UpdateShipment(PICKED_UP) error = %v", err)
+	}
+	if response.FulfillmentStatus != string(domain.FulfillmentStatusPickedUp) {
+		t.Fatalf("fulfillment status = %q; want PICKED_UP", response.FulfillmentStatus)
+	}
+	if len(notifier.events) != 1 || notifier.events[0] != domain.OrderEmailPickedUp {
+		t.Fatalf("notifier events = %v; want one PICKED_UP email", notifier.events)
+	}
+}
+
+func TestUpdateShipmentRejectsInvalidTransitions(t *testing.T) {
+	orderID := uuid.New()
+	repo := &orderRepositoryStub{
+		order: &domain.Order{
+			ID:                orderID,
+			ShippingMethod:    domain.ShippingMethodShipping,
+			PaymentStatus:     domain.PaymentStatusSettled,
+			FulfillmentStatus: domain.FulfillmentStatusProcessing,
+		},
+	}
+	service := NewOrderService(repo).(*orderService)
+
+	if _, err := service.UpdateShipment(context.Background(), orderID.String(), domain.OrderShipmentRequest{Status: "DELIVERED"}); !errors.Is(err, domain.ErrInvalidFulfillmentTransition) {
+		t.Fatalf("UpdateShipment(PROCESSING -> DELIVERED) error = %v; want ErrInvalidFulfillmentTransition", err)
+	}
+	if _, err := service.UpdateShipment(context.Background(), orderID.String(), domain.OrderShipmentRequest{Status: "SHIPPED"}); !errors.Is(err, domain.ErrTrackingNumberRequired) {
+		t.Fatalf("UpdateShipment(SHIPPED without tracking) error = %v; want ErrTrackingNumberRequired", err)
+	}
+}
+
+func TestUpdateShipmentRequiresSettledPayment(t *testing.T) {
+	orderID := uuid.New()
+	repo := &orderRepositoryStub{
+		order: &domain.Order{
+			ID:                orderID,
+			ShippingMethod:    domain.ShippingMethodShipping,
+			PaymentStatus:     domain.PaymentStatusPending,
+			FulfillmentStatus: domain.FulfillmentStatusProcessing,
+		},
+	}
+	service := NewOrderService(repo).(*orderService)
+
+	if _, err := service.UpdateShipment(context.Background(), orderID.String(), domain.OrderShipmentRequest{Status: "SHIPPED", TrackingNumber: "JX1"}); !errors.Is(err, domain.ErrFulfillmentNotPaid) {
+		t.Fatalf("UpdateShipment(unpaid) error = %v; want ErrFulfillmentNotPaid", err)
+	}
+}
+
+func TestGetShippingLabel(t *testing.T) {
+	orderID := uuid.New()
+	variantID := uuid.New()
+	address := "Jl. Cibabat No. 123, Cimahi"
+	courier := "JNE"
+	tracking := "JX1234567890"
+	order := &domain.Order{
+		ID:              orderID,
+		ExternalID:      stringPointer("INV-20261118-001"),
+		CustomerName:    "Muhamad Nur Indra",
+		CustomerPhone:   "081234567890",
+		ShippingAddress: &address,
+		ShippingMethod:  domain.ShippingMethodShipping,
+		ShippingCourier: &courier,
+		TrackingNumber:  &tracking,
+		TotalAmount:     200000,
+		PaymentStatus:   domain.PaymentStatusSettled,
+		Items: []domain.OrderItem{{
+			ProductVariantID: variantID,
+			Quantity:         2,
+			PriceAtPurchase:  100000,
+			ProductVariant: &domain.ProductVariant{
+				Size:  "M",
+				Color: stringPointer("Hitam"),
+				Product: &domain.Product{
+					Title: "Kaos Polos",
+				},
+			},
+		}},
+	}
+	repo := &orderRepositoryStub{order: order}
+	service := NewOrderService(repo).(*orderService)
+
+	label, err := service.GetShippingLabel(context.Background(), orderID.String())
+	if err != nil {
+		t.Fatalf("GetShippingLabel() error = %v", err)
+	}
+	if label.OrderNumber != "INV-20261118-001" || label.TrackingNumber != tracking || label.ShippingCourier != courier {
+		t.Fatalf("unexpected label data: %+v", label)
+	}
+	if len(label.Items) != 1 || label.Items[0].Name != "Kaos Polos" || label.Items[0].Quantity != 2 {
+		t.Fatalf("unexpected label items: %+v", label.Items)
+	}
+}
+
+func TestGetShippingLabelRejectsPickupAndMissingTracking(t *testing.T) {
+	orderID := uuid.New()
+	repo := &orderRepositoryStub{
+		order: &domain.Order{
+			ID:             orderID,
+			ShippingMethod: domain.ShippingMethodPickupStore,
+		},
+	}
+	service := NewOrderService(repo).(*orderService)
+
+	if _, err := service.GetShippingLabel(context.Background(), orderID.String()); !errors.Is(err, domain.ErrShippingLabelOnlyForShipping) {
+		t.Fatalf("GetShippingLabel(pickup) error = %v; want ErrShippingLabelOnlyForShipping", err)
+	}
+
+	repo.order.ShippingMethod = domain.ShippingMethodShipping
+	if _, err := service.GetShippingLabel(context.Background(), orderID.String()); !errors.Is(err, domain.ErrShippingLabelTrackingRequired) {
+		t.Fatalf("GetShippingLabel(no tracking) error = %v; want ErrShippingLabelTrackingRequired", err)
 	}
 }
 

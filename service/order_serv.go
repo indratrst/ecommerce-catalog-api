@@ -15,7 +15,12 @@ import (
 type orderService struct {
 	orderRepo domain.OrderRepository
 	midtrans  *midtransClient
+	notifier  domain.OrderNotifier
 }
+
+type noopOrderNotifier struct{}
+
+func (noopOrderNotifier) NotifyOrderStatus(context.Context, *domain.Order, domain.OrderEmailEvent) {}
 
 // nullableString mengubah pointer string menjadi string kosong jika nil.
 func nullableString(value *string) string {
@@ -26,9 +31,18 @@ func nullableString(value *string) string {
 }
 
 // NewOrderService membuat layanan order dengan repository yang digunakan untuk
-// menyimpan dan mengambil data order.
-func NewOrderService(orderRepo domain.OrderRepository) domain.OrderService {
-	return &orderService{orderRepo: orderRepo, midtrans: newMidtransClientFromEnv()}
+// menyimpan dan mengambil data order. Notifier opsional agar test lama tetap
+// dapat menggunakan constructor yang sama.
+func NewOrderService(orderRepo domain.OrderRepository, notifiers ...domain.OrderNotifier) domain.OrderService {
+	var notifier domain.OrderNotifier = noopOrderNotifier{}
+	if len(notifiers) > 0 && notifiers[0] != nil {
+		notifier = notifiers[0]
+	}
+	return &orderService{
+		orderRepo: orderRepo,
+		midtrans:  newMidtransClientFromEnv(),
+		notifier:  notifier,
+	}
 }
 
 // CreateOrder memvalidasi data checkout, menghitung total dari item, lalu
@@ -252,47 +266,33 @@ func (s *orderService) GetOrderByID(ctx context.Context, id string) (*domain.Ord
 	return &response, nil
 }
 
-// UpdateShipment menyimpan nomor pelacakan pada order dan mengubah status
-// pemenuhannya menjadi shipped. orderID harus berupa UUID yang valid.
+// UpdateShipment memvalidasi dan menerapkan transisi fulfillment secara atomik.
+// Email hanya dikirim ketika resi baru terbit atau order selesai.
 func (s *orderService) UpdateShipment(ctx context.Context, orderID string, req domain.OrderShipmentRequest) (*domain.OrderResponse, error) {
 	parsedID, err := uuid.Parse(orderID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("invalid order id")
 	}
 
-	order, err := s.orderRepo.FindByID(ctx, parsedID)
+	target := domain.FulfillmentStatus(strings.ToUpper(strings.TrimSpace(req.Status)))
+	result, err := s.orderRepo.UpdateShipment(ctx, parsedID, target, req.TrackingNumber)
 	if err != nil {
 		return nil, err
 	}
 
-	switch domain.FulfillmentStatus(req.Status) {
-	case domain.FulfillmentStatusReadyToPickup:
-		if order.ShippingMethod != domain.ShippingMethodPickupStore {
-			return nil, fmt.Errorf("ready to pickup only applies to pickup orders")
-		}
-		order.FulfillmentStatus = domain.FulfillmentStatusReadyToPickup
-	case domain.FulfillmentStatusPickedUp:
-		if order.ShippingMethod != domain.ShippingMethodPickupStore {
-			return nil, fmt.Errorf("picked up only applies to pickup orders")
-		}
-		order.FulfillmentStatus = domain.FulfillmentStatusPickedUp
-	case domain.FulfillmentStatusShipped:
-		if strings.TrimSpace(req.TrackingNumber) == "" {
-			return nil, fmt.Errorf("tracking number is required")
-		}
-		trackingNumber := strings.TrimSpace(req.TrackingNumber)
-		order.TrackingNumber = &trackingNumber
-		order.FulfillmentStatus = domain.FulfillmentStatusShipped
-	case domain.FulfillmentStatusDelivered:
-		order.FulfillmentStatus = domain.FulfillmentStatusDelivered
-	default:
-		return nil, fmt.Errorf("unsupported fulfillment status %q", req.Status)
+	if result.TrackingNumberSet {
+		s.notifier.NotifyOrderStatus(context.Background(), result.Order, domain.OrderEmailShipped)
 	}
-	if err := s.orderRepo.Update(ctx, order); err != nil {
-		return nil, err
+	if result.Completed {
+		switch result.NewStatus {
+		case domain.FulfillmentStatusPickedUp:
+			s.notifier.NotifyOrderStatus(context.Background(), result.Order, domain.OrderEmailPickedUp)
+		case domain.FulfillmentStatusDelivered:
+			s.notifier.NotifyOrderStatus(context.Background(), result.Order, domain.OrderEmailDelivered)
+		}
 	}
 
-	response := orderResponses([]domain.Order{*order})[0]
+	response := orderResponses([]domain.Order{*result.Order})[0]
 	return &response, nil
 }
 
@@ -310,13 +310,75 @@ func (s *orderService) UpdateTrackingNumber(ctx context.Context, orderID string,
 		return nil, fmt.Errorf("tracking number must not exceed 100 characters")
 	}
 
-	order, err := s.orderRepo.UpdateTrackingNumber(ctx, parsedID, trackingNumber)
+	result, err := s.orderRepo.UpdateShipment(ctx, parsedID, domain.FulfillmentStatusShipped, trackingNumber)
 	if err != nil {
 		return nil, err
 	}
+	if result.TrackingNumberSet {
+		s.notifier.NotifyOrderStatus(context.Background(), result.Order, domain.OrderEmailShipped)
+	}
 
-	response := orderResponses([]domain.Order{*order})[0]
+	response := orderResponses([]domain.Order{*result.Order})[0]
 	return &response, nil
+}
+
+// GetShippingLabel menyiapkan data label pengiriman yang siap dirender menjadi
+// halaman HTML untuk dicetak.
+func (s *orderService) GetShippingLabel(ctx context.Context, orderID string) (*domain.ShippingLabelResponse, error) {
+	parsedID, err := uuid.Parse(orderID)
+	if err != nil {
+		return nil, fmt.Errorf("invalid order id")
+	}
+
+	order, err := s.orderRepo.FindByID(ctx, parsedID)
+	if err != nil {
+		return nil, err
+	}
+	if order.ShippingMethod != domain.ShippingMethodShipping {
+		return nil, domain.ErrShippingLabelOnlyForShipping
+	}
+	trackingNumber := nullableString(order.TrackingNumber)
+	if strings.TrimSpace(trackingNumber) == "" {
+		return nil, domain.ErrShippingLabelTrackingRequired
+	}
+
+	orderNumber := order.ID.String()
+	if order.ExternalID != nil && strings.TrimSpace(*order.ExternalID) != "" {
+		orderNumber = *order.ExternalID
+	}
+
+	items := make([]domain.ShippingLabelItem, 0, len(order.Items))
+	for _, item := range order.Items {
+		name := "Variant " + item.ProductVariantID.String()
+		size := ""
+		color := ""
+		if item.ProductVariant != nil {
+			size = item.ProductVariant.Size
+			color = nullableString(item.ProductVariant.Color)
+			if item.ProductVariant.Product != nil && strings.TrimSpace(item.ProductVariant.Product.Title) != "" {
+				name = item.ProductVariant.Product.Title
+			}
+		}
+		items = append(items, domain.ShippingLabelItem{
+			Name:     name,
+			Size:     size,
+			Color:    color,
+			Quantity: item.Quantity,
+			Price:    item.PriceAtPurchase,
+		})
+	}
+
+	return &domain.ShippingLabelResponse{
+		OrderNumber:     orderNumber,
+		CustomerName:    order.CustomerName,
+		CustomerPhone:   order.CustomerPhone,
+		ShippingAddress: nullableString(order.ShippingAddress),
+		ShippingCourier: nullableString(order.ShippingCourier),
+		TrackingNumber:  trackingNumber,
+		TotalAmount:     order.TotalAmount,
+		CreatedAt:       order.CreatedAt.Format("02 Jan 2006 15:04"),
+		Items:           items,
+	}, nil
 }
 
 func orderResponses(orders []domain.Order) []domain.OrderResponse {
@@ -352,5 +414,12 @@ func (s *orderService) ProcessPaymentWebhook(ctx context.Context, payload map[st
 	if status == domain.PaymentStatusPending {
 		return nil
 	}
-	return s.orderRepo.ProcessPaymentNotification(ctx, externalID, amount, status, paymentMethod)
+	result, err := s.orderRepo.ProcessPaymentNotification(ctx, externalID, amount, status, paymentMethod)
+	if err != nil {
+		return err
+	}
+	if result != nil && result.SettledTransition && result.Order != nil {
+		s.notifier.NotifyOrderStatus(context.Background(), result.Order, domain.OrderEmailPaymentSettled)
+	}
+	return nil
 }

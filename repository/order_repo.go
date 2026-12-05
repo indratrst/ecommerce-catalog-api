@@ -36,8 +36,9 @@ func (r *orderRepository) CreateWithItems(ctx context.Context, order *domain.Ord
 	})
 }
 
-func (r *orderRepository) ProcessPaymentNotification(ctx context.Context, externalID string, amount int, status domain.PaymentStatus, paymentMethod string) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+func (r *orderRepository) ProcessPaymentNotification(ctx context.Context, externalID string, amount int, status domain.PaymentStatus, paymentMethod string) (*domain.PaymentNotificationResult, error) {
+	var result *domain.PaymentNotificationResult
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var order domain.Order
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("external_id = ?", externalID).
@@ -49,9 +50,11 @@ func (r *orderRepository) ProcessPaymentNotification(ctx context.Context, extern
 		}
 
 		if order.StockReduced {
+			result = &domain.PaymentNotificationResult{Order: &order}
 			return nil
 		}
 
+		settledTransition := false
 		if status == domain.PaymentStatusSettled {
 			quantities := make(map[uuid.UUID]int, len(order.Items))
 			if err := tx.Where("order_id = ?", order.ID).Find(&order.Items).Error; err != nil {
@@ -71,17 +74,19 @@ func (r *orderRepository) ProcessPaymentNotification(ctx context.Context, extern
 
 			for _, variantID := range variantIDs {
 				quantity := quantities[variantID]
-				result := tx.Model(&domain.ProductVariant{}).
+				updateResult := tx.Model(&domain.ProductVariant{}).
 					Where("id = ? AND is_active = ? AND stock >= ?", variantID, true, quantity).
 					UpdateColumn("stock", gorm.Expr("stock - ?", quantity))
-				if result.Error != nil {
-					return fmt.Errorf("failed to reduce stock for product variant %s: %w", variantID, result.Error)
+				if updateResult.Error != nil {
+					return fmt.Errorf("failed to reduce stock for product variant %s: %w", variantID, updateResult.Error)
 				}
-				if result.RowsAffected != 1 {
+				if updateResult.RowsAffected != 1 {
 					return fmt.Errorf("insufficient stock or inactive product variant: %s", variantID)
 				}
 			}
+			settledTransition = order.PaymentStatus != domain.PaymentStatusSettled
 		} else if order.PaymentStatus == domain.PaymentStatusSettled {
+			result = &domain.PaymentNotificationResult{Order: &order}
 			return nil
 		}
 
@@ -97,16 +102,32 @@ func (r *orderRepository) ProcessPaymentNotification(ctx context.Context, extern
 			(order.FulfillmentStatus == "" || order.FulfillmentStatus == domain.FulfillmentStatusNotApplicable) {
 			if order.ShippingMethod == domain.ShippingMethodPickupStore {
 				updates["fulfillment_status"] = domain.FulfillmentStatusReadyToPickup
+				order.FulfillmentStatus = domain.FulfillmentStatusReadyToPickup
 			} else {
 				updates["fulfillment_status"] = domain.FulfillmentStatusProcessing
+				order.FulfillmentStatus = domain.FulfillmentStatusProcessing
 			}
 		}
 
 		if err := tx.Model(&order).Updates(updates).Error; err != nil {
 			return fmt.Errorf("failed to update order payment status: %w", err)
 		}
+
+		order.PaymentStatus = status
+		if paymentMethod != "" {
+			order.PaymentMethod = &paymentMethod
+		}
+		order.StockReduced = status == domain.PaymentStatusSettled
+		result = &domain.PaymentNotificationResult{
+			Order:             &order,
+			SettledTransition: settledTransition,
+		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (r *orderRepository) FindByID(ctx context.Context, id uuid.UUID) (*domain.Order, error) {
@@ -114,6 +135,9 @@ func (r *orderRepository) FindByID(ctx context.Context, id uuid.UUID) (*domain.O
 	if err := r.db.WithContext(ctx).
 		Preload("Items.ProductVariant.Product").
 		First(&order, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, domain.ErrOrderNotFound
+		}
 		return nil, err
 	}
 	return &order, nil
@@ -144,9 +168,10 @@ func (r *orderRepository) Update(ctx context.Context, order *domain.Order) error
 	return r.db.WithContext(ctx).Save(order).Error
 }
 
-func (r *orderRepository) UpdateTrackingNumber(ctx context.Context, id uuid.UUID, trackingNumber string) (*domain.Order, error) {
-	var order domain.Order
+func (r *orderRepository) UpdateShipment(ctx context.Context, id uuid.UUID, target domain.FulfillmentStatus, trackingNumber string) (*domain.ShipmentUpdateResult, error) {
+	var result *domain.ShipmentUpdateResult
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var order domain.Order
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Preload("Items.ProductVariant.Product").
 			First(&order, "id = ?", id).Error; err != nil {
@@ -156,26 +181,32 @@ func (r *orderRepository) UpdateTrackingNumber(ctx context.Context, id uuid.UUID
 			return err
 		}
 
-		if order.TrackingNumber != nil && strings.TrimSpace(*order.TrackingNumber) != "" {
-			return domain.ErrTrackingNumberAlreadySet
-		}
-		if order.ShippingMethod == domain.ShippingMethodPickupStore {
-			return domain.ErrTrackingNotAllowed
-		}
-
-		if err := tx.Model(&domain.Order{}).Where("id = ?", order.ID).Updates(map[string]interface{}{
-			"tracking_number":    trackingNumber,
-			"fulfillment_status": domain.FulfillmentStatusShipped,
-		}).Error; err != nil {
+		trackingSet, completed, err := domain.ValidateFulfillmentTransition(order, target, trackingNumber)
+		if err != nil {
 			return err
 		}
 
-		order.TrackingNumber = &trackingNumber
-		order.FulfillmentStatus = domain.FulfillmentStatusShipped
+		updates := map[string]interface{}{"fulfillment_status": target}
+		if trackingSet {
+			trimmed := strings.TrimSpace(trackingNumber)
+			updates["tracking_number"] = trimmed
+			order.TrackingNumber = &trimmed
+		}
+		if err := tx.Model(&domain.Order{}).Where("id = ?", order.ID).Updates(updates).Error; err != nil {
+			return err
+		}
+
+		order.FulfillmentStatus = target
+		result = &domain.ShipmentUpdateResult{
+			Order:             &order,
+			TrackingNumberSet: trackingSet,
+			Completed:         completed,
+			NewStatus:         target,
+		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &order, nil
+	return result, nil
 }
