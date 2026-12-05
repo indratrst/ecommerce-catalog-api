@@ -143,6 +143,20 @@ func (r *orderRepository) FindByID(ctx context.Context, id uuid.UUID) (*domain.O
 	return &order, nil
 }
 
+func (r *orderRepository) FindByExternalIDAndEmail(ctx context.Context, externalID, email string) (*domain.Order, error) {
+	var order domain.Order
+	if err := r.db.WithContext(ctx).
+		Preload("Items.ProductVariant.Product").
+		Where("external_id = ? AND LOWER(customer_email) = ?", strings.TrimSpace(externalID), strings.ToLower(strings.TrimSpace(email))).
+		First(&order).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, domain.ErrOrderNotFound
+		}
+		return nil, err
+	}
+	return &order, nil
+}
+
 func (r *orderRepository) FindAll(ctx context.Context) ([]domain.Order, error) {
 	var orders []domain.Order
 	err := r.db.WithContext(ctx).

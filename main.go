@@ -93,6 +93,10 @@ func main() {
 	// Checkout dapat dilakukan sebagai tamu atau dengan akun yang terautentikasi.
 	api.Post("/orders/checkout", middleware.OptionalProtected(), orderHand.CreateOrder)
 
+	// Pelacakan publik untuk pembeli tamu. Harus didaftarkan sebelum route
+	// protected /orders/:id agar tidak tertangkap middleware JWT.
+	api.Get("/orders/track", orderHand.TrackOrder)
+
 	// Public Webhook
 	api.Post("/webhooks/payment", orderHand.ProcessPaymentWebhook)
 	api.Post("/payment/midtrans/notification", orderHand.ProcessPaymentWebhook)

@@ -76,6 +76,14 @@ func (r *orderRepositoryStub) FindByUserID(context.Context, uuid.UUID) ([]domain
 	return nil, nil
 }
 
+func (r *orderRepositoryStub) FindByExternalIDAndEmail(_ context.Context, externalID, email string) (*domain.Order, error) {
+	if r.order == nil || r.order.ExternalID == nil ||
+		*r.order.ExternalID != externalID || !strings.EqualFold(r.order.CustomerEmail, email) {
+		return nil, domain.ErrOrderNotFound
+	}
+	return r.order, nil
+}
+
 func (r *orderRepositoryStub) Update(_ context.Context, order *domain.Order) error {
 	r.order = order
 	return nil
@@ -528,6 +536,108 @@ func TestUpdateShipmentRequiresSettledPayment(t *testing.T) {
 
 	if _, err := service.UpdateShipment(context.Background(), orderID.String(), domain.OrderShipmentRequest{Status: "SHIPPED", TrackingNumber: "JX1"}); !errors.Is(err, domain.ErrFulfillmentNotPaid) {
 		t.Fatalf("UpdateShipment(unpaid) error = %v; want ErrFulfillmentNotPaid", err)
+	}
+}
+
+func TestTrackOrderReturnsSafeTrackingResponse(t *testing.T) {
+	orderID := uuid.New()
+	variantID := uuid.New()
+	externalID := "INV-20261205-TRACK001"
+	email := "tryjust212@gmail.com"
+	address := "Jl. Cibabat No. 123, Cimahi"
+	courier := "JNE"
+	tracking := "JX123456789ID"
+	order := &domain.Order{
+		ID:                orderID,
+		ExternalID:        &externalID,
+		CustomerEmail:     email,
+		CustomerName:      "Try Just",
+		ShippingMethod:    domain.ShippingMethodShipping,
+		ShippingAddress:   &address,
+		ShippingCourier:   &courier,
+		TrackingNumber:    &tracking,
+		TotalAmount:       350000,
+		PaymentStatus:     domain.PaymentStatusSettled,
+		FulfillmentStatus: domain.FulfillmentStatusShipped,
+		CreatedAt:         time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC),
+		UpdatedAt:         time.Date(2026, 12, 5, 11, 0, 0, 0, time.UTC),
+		Items: []domain.OrderItem{{
+			ProductVariantID: variantID,
+			Quantity:         1,
+			PriceAtPurchase:  350000,
+			ProductVariant: &domain.ProductVariant{
+				Size:  "L",
+				Color: stringPointer("Black"),
+				Product: &domain.Product{
+					Title: "Jaket Outdoor Waterproof",
+				},
+			},
+		}},
+	}
+	service := NewOrderService(&orderRepositoryStub{order: order}).(*orderService)
+
+	res, err := service.TrackOrder(context.Background(), "  "+externalID+"  ", "  TRYJUST212@GMAIL.COM  ")
+	if err != nil {
+		t.Fatalf("TrackOrder() error = %v", err)
+	}
+	if res.ExternalID != externalID || res.CustomerName != "Try Just" {
+		t.Fatalf("unexpected tracking identity: %+v", res)
+	}
+	if res.StatusLabel != "Pesanan dalam pengiriman" || res.TrackingNumber != tracking || res.ShippingCourier != courier {
+		t.Fatalf("unexpected tracking status: %+v", res)
+	}
+	if res.ShippingAddress != address || res.TotalAmount != 350000 {
+		t.Fatalf("unexpected tracking details: %+v", res)
+	}
+	if len(res.Items) != 1 || res.Items[0].Name != "Jaket Outdoor Waterproof" ||
+		res.Items[0].Size != "L" || res.Items[0].Color != "Black" ||
+		res.Items[0].Quantity != 1 || res.Items[0].Price != 350000 {
+		t.Fatalf("unexpected tracking items: %+v", res.Items)
+	}
+}
+
+func TestTrackOrderRejectsMissingOrMismatchedCredentials(t *testing.T) {
+	externalID := "INV-20261205-TRACK001"
+	order := &domain.Order{ExternalID: &externalID, CustomerEmail: "tryjust212@gmail.com"}
+	service := NewOrderService(&orderRepositoryStub{order: order}).(*orderService)
+
+	if _, err := service.TrackOrder(context.Background(), "", "tryjust212@gmail.com"); !errors.Is(err, domain.ErrTrackingCredentialsRequired) {
+		t.Fatalf("TrackOrder(no externalId) error = %v; want ErrTrackingCredentialsRequired", err)
+	}
+	if _, err := service.TrackOrder(context.Background(), externalID, ""); !errors.Is(err, domain.ErrTrackingCredentialsRequired) {
+		t.Fatalf("TrackOrder(no email) error = %v; want ErrTrackingCredentialsRequired", err)
+	}
+	if _, err := service.TrackOrder(context.Background(), externalID, "other@example.com"); !errors.Is(err, domain.ErrOrderNotFound) {
+		t.Fatalf("TrackOrder(wrong email) error = %v; want ErrOrderNotFound", err)
+	}
+}
+
+func TestTrackingStatusLabel(t *testing.T) {
+	tests := []struct {
+		name              string
+		paymentStatus     domain.PaymentStatus
+		fulfillmentStatus domain.FulfillmentStatus
+		want              string
+	}{
+		{"pending", domain.PaymentStatusPending, domain.FulfillmentStatusNotApplicable, "Menunggu pembayaran"},
+		{"settled", domain.PaymentStatusSettled, domain.FulfillmentStatusNotApplicable, "Pembayaran diterima"},
+		{"processing", domain.PaymentStatusSettled, domain.FulfillmentStatusProcessing, "Pesanan sedang diproses"},
+		{"ready pickup", domain.PaymentStatusSettled, domain.FulfillmentStatusReadyToPickup, "Pesanan siap diambil di toko"},
+		{"shipped", domain.PaymentStatusSettled, domain.FulfillmentStatusShipped, "Pesanan dalam pengiriman"},
+		{"delivered", domain.PaymentStatusSettled, domain.FulfillmentStatusDelivered, "Pesanan telah diterima"},
+		{"picked up", domain.PaymentStatusSettled, domain.FulfillmentStatusPickedUp, "Pesanan telah diambil di toko"},
+		{"expired", domain.PaymentStatusExpired, domain.FulfillmentStatusNotApplicable, "Pembayaran kadaluarsa"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := trackingStatusLabel(&domain.Order{
+				PaymentStatus:     tt.paymentStatus,
+				FulfillmentStatus: tt.fulfillmentStatus,
+			})
+			if got != tt.want {
+				t.Fatalf("trackingStatusLabel() = %q; want %q", got, tt.want)
+			}
+		})
 	}
 }
 

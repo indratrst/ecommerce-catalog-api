@@ -266,6 +266,90 @@ func (s *orderService) GetOrderByID(ctx context.Context, id string) (*domain.Ord
 	return &response, nil
 }
 
+// TrackOrder mengambil order publik berdasarkan externalId dan email.
+// Pasangan yang tidak cocok selalu menghasilkan ErrOrderNotFound agar invoice
+// tidak dapat dienumerasi.
+func (s *orderService) TrackOrder(ctx context.Context, externalID, email string) (*domain.OrderTrackingResponse, error) {
+	externalID = strings.TrimSpace(externalID)
+	email = strings.TrimSpace(email)
+	if externalID == "" || email == "" {
+		return nil, domain.ErrTrackingCredentialsRequired
+	}
+
+	order, err := s.orderRepo.FindByExternalIDAndEmail(ctx, externalID, email)
+	if err != nil {
+		return nil, err
+	}
+
+	items := make([]domain.OrderTrackingItem, 0, len(order.Items))
+	for _, item := range order.Items {
+		name := "Variant " + item.ProductVariantID.String()
+		size := ""
+		color := ""
+		if item.ProductVariant != nil {
+			size = item.ProductVariant.Size
+			color = nullableString(item.ProductVariant.Color)
+			if item.ProductVariant.Product != nil && strings.TrimSpace(item.ProductVariant.Product.Title) != "" {
+				name = item.ProductVariant.Product.Title
+			}
+		}
+		items = append(items, domain.OrderTrackingItem{
+			Name:     name,
+			Size:     size,
+			Color:    color,
+			Quantity: item.Quantity,
+			Price:    item.PriceAtPurchase,
+		})
+	}
+
+	return &domain.OrderTrackingResponse{
+		ExternalID:        nullableString(order.ExternalID),
+		CustomerName:      order.CustomerName,
+		ShippingMethod:    string(order.ShippingMethod),
+		ShippingCourier:   nullableString(order.ShippingCourier),
+		ShippingAddress:   nullableString(order.ShippingAddress),
+		TrackingNumber:    nullableString(order.TrackingNumber),
+		TotalAmount:       order.TotalAmount,
+		PaymentStatus:     string(order.PaymentStatus),
+		FulfillmentStatus: string(order.FulfillmentStatus),
+		StatusLabel:       trackingStatusLabel(order),
+		CreatedAt:         order.CreatedAt.Format(time.RFC3339),
+		UpdatedAt:         order.UpdatedAt.Format(time.RFC3339),
+		Items:             items,
+	}, nil
+}
+
+func trackingStatusLabel(order *domain.Order) string {
+	switch order.PaymentStatus {
+	case domain.PaymentStatusExpired:
+		return "Pembayaran kadaluarsa"
+	case domain.PaymentStatusCancel:
+		return "Pembayaran dibatalkan"
+	case domain.PaymentStatusFailed:
+		return "Pembayaran gagal"
+	case domain.PaymentStatusPending:
+		return "Menunggu pembayaran"
+	}
+
+	switch order.FulfillmentStatus {
+	case domain.FulfillmentStatusProcessing:
+		return "Pesanan sedang diproses"
+	case domain.FulfillmentStatusReadyToPickup:
+		return "Pesanan siap diambil di toko"
+	case domain.FulfillmentStatusShipped:
+		return "Pesanan dalam pengiriman"
+	case domain.FulfillmentStatusDelivered:
+		return "Pesanan telah diterima"
+	case domain.FulfillmentStatusPickedUp:
+		return "Pesanan telah diambil di toko"
+	case domain.FulfillmentStatusNotApplicable, "":
+		if order.PaymentStatus == domain.PaymentStatusSettled {
+			return "Pembayaran diterima"
+		}
+	}
+	return "Status pesanan diperbarui"
+}
+
 // UpdateShipment memvalidasi dan menerapkan transisi fulfillment secara atomik.
 // Email hanya dikirim ketika resi baru terbit atau order selesai.
 func (s *orderService) UpdateShipment(ctx context.Context, orderID string, req domain.OrderShipmentRequest) (*domain.OrderResponse, error) {

@@ -390,6 +390,45 @@ Response Success (201 Created):
   }
 }
 ```
+### Guest order tracking (public)
+
+`GET /orders/track?externalId=INV-...&email=buyer@example.com`
+
+Tidak memerlukan JWT. `externalId` dan `email` wajib diisi. `externalId` di-trim dan `email` dibandingkan tanpa membedakan huruf besar/kecil dengan `customerEmail` order. Parameter yang kurang menghasilkan `400`; invoice tidak ditemukan dan email yang tidak cocok sama-sama menghasilkan `404` generik agar invoice tidak dapat dienumerasi.
+
+Response Success (200 OK):
+
+```JSON
+{
+  "success": true,
+  "message": "Order tracked successfully",
+  "data": {
+    "externalId": "INV-20261205-610fb874-23ea-492d-8031-742a2dc0f119",
+    "customerName": "Try Just",
+    "shippingMethod": "PICKUP_STORE",
+    "shippingAddress": "Toko Utama Bandung",
+    "trackingNumber": "PICK-12345",
+    "totalAmount": 350000,
+    "paymentStatus": "SETTLEMENT",
+    "fulfillmentStatus": "READY_TO_PICKUP",
+    "statusLabel": "Pesanan siap diambil di toko",
+    "createdAt": "2026-12-05T05:53:19Z",
+    "updatedAt": "2026-12-05T05:53:25Z",
+    "items": [
+      {
+        "name": "Jaket Outdoor Waterproof",
+        "size": "L",
+        "color": "Black",
+        "quantity": 1,
+        "price": 350000
+      }
+    ]
+  }
+}
+```
+
+Response tracking tidak menyertakan `snapToken`, `snapRedirectUrl`, `userId`, maupun `customerEmail`.
+
 ## 5. Webhooks
 POST /api/v1/payment/midtrans/notification (legacy alias: `POST /api/v1/webhooks/payment`)
 Signature Verified — Menerima notifikasi server-to-server dari Midtrans. Signature dihitung dari `order_id + status_code + gross_amount + MIDTRANS_SERVER_KEY` menggunakan SHA-512. Stok baru dikurangi satu kali saat `transaction_status` adalah `settlement`/`success` atau `capture` dengan `fraud_status` `accept`; status pembayaran lain tidak mengurangi stok.

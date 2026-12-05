@@ -97,6 +97,10 @@ Ensure you have the following installed on your host machine:
 
    `GET /api/v1/orders/:id/shipping-label` returns a print-ready HTML label (ADMIN/SUPERUSER only). It is available only for shipping orders that already have a tracking number; pickup orders return `400` and missing tracking numbers return `409`. Open the URL in a browser and print it.
 
+   ### Public guest order tracking
+
+   Guests can track an order without a JWT using `GET /api/v1/orders/track?externalId=INV-...&email=buyer@example.com`. Both parameters are required. `externalId` is trimmed, and the email is compared case-insensitively against the order's `customerEmail`. A successful response returns the safe order status, fulfillment status, tracking number, courier, shipping address, total, line items, and a human-readable `statusLabel`; payment tokens and internal IDs are never exposed. A missing parameter returns `400`, while an unknown invoice or mismatched email both return the same generic `404` to prevent invoice enumeration.
+
    ### Order status emails
 
    Order status emails are sent asynchronously in the background so checkout, webhooks, and admin requests are not blocked by SMTP. Emails are sent to the `customerEmail` stored on the order (guest checkout included) when:

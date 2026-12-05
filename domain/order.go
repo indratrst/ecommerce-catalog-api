@@ -117,6 +117,7 @@ var (
 	ErrFulfillmentNotPaid            = errors.New("order payment is not settled")
 	ErrShippingLabelOnlyForShipping  = errors.New("shipping labels are only available for shipping orders")
 	ErrShippingLabelTrackingRequired = errors.New("tracking number is required before printing a shipping label")
+	ErrTrackingCredentialsRequired   = errors.New("externalId and email are required")
 )
 
 // OrderEmailEvent adalah momen status order yang memicu notifikasi email.
@@ -259,12 +260,37 @@ type ShippingLabelResponse struct {
 	Items           []ShippingLabelItem `json:"items"`
 }
 
+type OrderTrackingItem struct {
+	Name     string `json:"name"`
+	Size     string `json:"size,omitempty"`
+	Color    string `json:"color,omitempty"`
+	Quantity int    `json:"quantity"`
+	Price    int    `json:"price"`
+}
+
+type OrderTrackingResponse struct {
+	ExternalID        string              `json:"externalId"`
+	CustomerName      string              `json:"customerName"`
+	ShippingMethod    string              `json:"shippingMethod"`
+	ShippingCourier   string              `json:"shippingCourier,omitempty"`
+	ShippingAddress   string              `json:"shippingAddress,omitempty"`
+	TrackingNumber    string              `json:"trackingNumber,omitempty"`
+	TotalAmount       int                 `json:"totalAmount"`
+	PaymentStatus     string              `json:"paymentStatus"`
+	FulfillmentStatus string              `json:"fulfillmentStatus"`
+	StatusLabel       string              `json:"statusLabel"`
+	CreatedAt         string              `json:"createdAt"`
+	UpdatedAt         string              `json:"updatedAt"`
+	Items             []OrderTrackingItem `json:"items"`
+}
+
 type OrderRepository interface {
 	CreateWithItems(ctx context.Context, order *Order, items []*OrderItem) error
 	ProcessPaymentNotification(ctx context.Context, externalID string, amount int, status PaymentStatus, paymentMethod string) (*PaymentNotificationResult, error)
 	FindAll(ctx context.Context) ([]Order, error)
 	FindByID(ctx context.Context, id uuid.UUID) (*Order, error)
 	FindByUserID(ctx context.Context, userID uuid.UUID) ([]Order, error)
+	FindByExternalIDAndEmail(ctx context.Context, externalID, email string) (*Order, error)
 	Update(ctx context.Context, order *Order) error
 	UpdateShipment(ctx context.Context, id uuid.UUID, target FulfillmentStatus, trackingNumber string) (*ShipmentUpdateResult, error)
 }
@@ -274,6 +300,7 @@ type OrderService interface {
 	GetOrders(ctx context.Context, userID string) ([]OrderResponse, error)
 	GetAllOrders(ctx context.Context) ([]OrderResponse, error)
 	GetOrderByID(ctx context.Context, id string) (*OrderResponse, error)
+	TrackOrder(ctx context.Context, externalID, email string) (*OrderTrackingResponse, error)
 	UpdateShipment(ctx context.Context, orderID string, req OrderShipmentRequest) (*OrderResponse, error)
 	UpdateTrackingNumber(ctx context.Context, orderID string, req OrderTrackingNumberRequest) (*OrderResponse, error)
 	GetShippingLabel(ctx context.Context, orderID string) (*ShippingLabelResponse, error)

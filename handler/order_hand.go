@@ -61,6 +61,24 @@ func (h *OrderHandler) GetOrders(c *fiber.Ctx) error {
 	return response.Success(c, fiber.StatusOK, "Orders retrieved successfully", res)
 }
 
+// TrackOrder memungkinkan pembeli tamu melacak order dengan externalId dan
+// email tanpa JWT. Semua ketidakcocokan data menghasilkan respons 404 generik.
+func (h *OrderHandler) TrackOrder(c *fiber.Ctx) error {
+	res, err := h.service.TrackOrder(c.UserContext(), c.Query("externalId"), c.Query("email"))
+	if err != nil {
+		switch {
+		case errors.Is(err, domain.ErrTrackingCredentialsRequired):
+			return response.Error(c, fiber.StatusBadRequest, err.Error(), nil)
+		case errors.Is(err, domain.ErrOrderNotFound):
+			return response.Error(c, fiber.StatusNotFound, "Pesanan tidak ditemukan", nil)
+		default:
+			log.Printf("[ERROR] TrackOrder: %v", err)
+			return response.Error(c, fiber.StatusInternalServerError, "Gagal melacak pesanan", nil)
+		}
+	}
+	return response.Success(c, fiber.StatusOK, "Order tracked successfully", res)
+}
+
 func (h *OrderHandler) GetOrderByID(c *fiber.Ctx) error {
 	orderID := c.Params("id")
 	res, err := h.service.GetOrderByID(c.UserContext(), orderID)
